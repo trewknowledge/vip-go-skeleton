@@ -163,7 +163,8 @@ jobs:
     env:
       # --checksum compares content, not mtime, so the fresh timestamps from a
       # new checkout/artifact don't cause every file to be re-transferred.
-      RSYNC_ARGS: "-az --checksum --delete --exclude='/uploads/' --exclude='/.git' --exclude='/.github' --exclude='/mu-plugins/wpe-*' --exclude='/mu-plugins/wpengine-*' --exclude='/mu-plugins/force-strong-passwords/' --exclude='/mu-plugins/mu-plugin.php' --exclude='/mu-plugins/slt-force-strong-passwords.php'"
+      # Paths that exist only on the server are excluded so --delete leaves them alone.
+      RSYNC_ARGS: "-az --checksum --delete --exclude='/uploads/' --exclude='/languages/' --exclude='/upgrade/' --exclude='/object-cache.php' --exclude='/db.php' --exclude='/.git' --exclude='/.github' --exclude='/mu-plugins/wpe-*' --exclude='/mu-plugins/wpengine-*' --exclude='/mu-plugins/force-strong-passwords/' --exclude='/mu-plugins/mu-plugin.php' --exclude='/mu-plugins/slt-force-strong-passwords.php'"
 
     steps:
       - name: Check out source code
@@ -182,26 +183,47 @@ jobs:
           pattern: built-*
           path: artifacts/
 
-      # Each artifact lands in artifacts/<name>/ and carries its own
-      # artifact-path.txt, so the destination never has to be parsed from the name.
+      # A pattern that matches one artifact unpacks it straight into artifacts/,
+      # not artifacts/<name>/, so artifacts are found by their manifest instead.
       - name: Restore theme directory structure
         if: needs.build_themes.result == 'success'
         run: |
-          shopt -s nullglob
-          for artifact_dir in artifacts/built-*/; do
-            artifact_dir="${artifact_dir%/}"
-            theme_path=$(cat "$artifact_dir/artifact-path.txt")
+          restored=0
+          while IFS= read -r manifest; do
+            artifact_dir=$(dirname "$manifest")
+            theme_path=$(cat "$manifest")
             case "$theme_path" in
               themes/*) ;;
               *) echo "::error::Unexpected theme path: $theme_path"; exit 1 ;;
             esac
             echo "Restoring $theme_path from $artifact_dir"
-            rm -f "$artifact_dir/artifact-path.txt"
+            rm -f "$manifest"
             rm -rf "$theme_path"
-            mkdir -p "$(dirname "$theme_path")"
-            mv "$artifact_dir" "$theme_path"
-          done
+            mkdir -p "$theme_path"
+            # cp, not mv: with one artifact, artifact_dir is artifacts/ itself.
+            cp -a "$artifact_dir/." "$theme_path/"
+            restored=$((restored + 1))
+          done < <(find artifacts -maxdepth 2 -name artifact-path.txt)
           rm -rf artifacts/
+          if [ "$restored" -eq 0 ]; then
+            echo "::error::No built themes were restored"
+            exit 1
+          fi
+
+      # rsync --delete would wipe the server's build/ if a theme shipped without one.
+      - name: Verify built themes
+        if: needs.build_themes.result == 'success'
+        env:
+          THEMES: ${{ needs.discover.outputs.themes }}
+        run: |
+          for theme in $(jq -r '.[]' <<< "$THEMES"); do
+            for file in build/js/main.js build/css/main.css; do
+              if [ ! -f "$theme/$file" ]; then
+                echo "::error::$theme is missing $file"
+                exit 1
+              fi
+            done
+          done
 
       - name: Clean up repository
         run: |
